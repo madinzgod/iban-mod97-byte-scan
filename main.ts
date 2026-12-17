@@ -22,6 +22,8 @@
 // - A line that is already decided — bad head, junk character, or more
 //   than 34 stripped characters — skips to its newline with the native
 //   indexOf instead of scanning the rest byte by byte.
+// - The common head shape (two letters, two check digits, no leading
+//   spaces) is taken in one lookahead instead of four loop turns.
 // - Output goes into a preallocated buffer, one write per file.
 
 import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
@@ -71,6 +73,29 @@ function main() {
       let r = 0;
 
       line: {
+        // Head fast path: two letters and two check digits with no
+        // leading spaces, which is how most lines start. Anything else
+        // falls through to the general head loop below.
+        if (i + 4 <= n) {
+          const v0 = LUT[buf[i]];
+          const v1 = LUT[buf[i + 1]];
+          const v2 = LUT[buf[i + 2]];
+          const v3 = LUT[buf[i + 3]];
+          if (
+            v0 >= 10 &&
+            v1 >= 10 &&
+            v2 >= 0 &&
+            v2 <= 9 &&
+            v3 >= 0 &&
+            v3 <= 9
+          ) {
+            c0 = buf[i] & 223;
+            c1 = buf[i + 1] & 223;
+            head = (v0 * 100 + v1) * 100 + v2 * 10 + v3;
+            pos = 4;
+            i += 4;
+          }
+        }
         // Head: the first four non-space characters.
         while (pos < 4) {
           const b = buf[i++];
