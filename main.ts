@@ -207,14 +207,39 @@ function main() {
                 i += 2;
                 k += 2;
                 vv = LUT[buf[i]];
-                if (vv < 10 || k >= 4) break;
+                if (vv < 10 || k >= 4) {
+                  // Same group-space continuation as digit chunks.
+                  if (k < 4 && buf[i] === 32) {
+                    let j = i + 1;
+                    while (buf[j] === 32) j++;
+                    const nv = LUT[buf[j]];
+                    if (nv >= 10) {
+                      i = j;
+                      vv = nv;
+                      continue;
+                    }
+                  }
+                  break;
+                }
                 continue;
               }
               r = r * 100 + vv;
               i++;
               k++;
               vv = LUT[buf[i]];
-              if (vv < 10 || k >= 4) break;
+              if (vv < 10 || k >= 4) {
+                if (k < 4 && buf[i] === 32) {
+                  let j = i + 1;
+                  while (buf[j] === 32) j++;
+                  const nv = LUT[buf[j]];
+                  if (nv >= 10) {
+                    i = j;
+                    vv = nv;
+                    continue;
+                  }
+                }
+                break;
+              }
             }
             pos += k;
             if (r > 1e7) r %= 97;
