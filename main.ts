@@ -101,14 +101,27 @@ function main() {
           const b = buf[i];
           const d = b - 48;
           if ((d >>> 0) < 10) {
+            // Digit run, two digits per step when the next byte is also
+            // a digit (the common case: digits are ~2/3 of all bytes).
+            // The chunk still caps at 8 digits for the float64 bound.
             let k = 0;
             let dd = d;
-            do {
+            for (;;) {
+              const d2 = buf[i + 1] - 48;
+              if ((d2 >>> 0) < 10 && k < 7) {
+                r = r * 100 + dd * 10 + d2;
+                i += 2;
+                k += 2;
+                dd = buf[i] - 48;
+                if ((dd >>> 0) >= 10 || k >= 8) break;
+                continue;
+              }
               r = r * 10 + dd;
               i++;
               k++;
               dd = buf[i] - 48;
-            } while ((dd >>> 0) < 10 && k < 8);
+              if ((dd >>> 0) >= 10 || k >= 8) break;
+            }
             pos += k;
             if (r > 1e7) r %= 97;
             if (pos > 34) {
@@ -131,14 +144,26 @@ function main() {
           }
           const v = LUT[b];
           if (v >= 10) {
+            // Letter run, two letters (four expanded digits) per step
+            // when possible; chunk caps at 4 letters = 8 digits.
             let k = 0;
             let vv = v;
-            do {
+            for (;;) {
+              const v2 = LUT[buf[i + 1]];
+              if (v2 >= 10 && k < 3) {
+                r = r * 10000 + vv * 100 + v2;
+                i += 2;
+                k += 2;
+                vv = LUT[buf[i]];
+                if (vv < 10 || k >= 4) break;
+                continue;
+              }
               r = r * 100 + vv;
               i++;
               k++;
               vv = LUT[buf[i]];
-            } while (vv >= 10 && k < 4);
+              if (vv < 10 || k >= 4) break;
+            }
             pos += k;
             if (r > 1e7) r %= 97;
             if (pos > 34) {
