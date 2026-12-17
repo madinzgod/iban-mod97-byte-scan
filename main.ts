@@ -1,135 +1,197 @@
-// Bulk IBAN checksum validator (ISO 13616 mod-97), one pass over the bytes.
+// Bulk IBAN checksum validator (ISO 13616 mod-97).
 //
-// For each input line: spaces are skipped, a-z is upper-cased, and the
-// answer is "<CC> VALID" or "<CC> INVALID" ("XX" when the first two
-// non-space characters are not both ASCII letters). An IBAN is valid iff
-// its stripped length is 15..34, it matches /^[A-Z]{2}\d{2}[A-Z0-9]+$/,
-// and the rearranged number (first four characters moved to the end,
-// letters expanded A=10..Z=35) is congruent to 1 mod 97.
+// Each input line answers "<CC> VALID" or "<CC> INVALID" ("XX" when the
+// first two non-space characters are not both ASCII letters). Spaces are
+// stripped, a-z is upper-cased, and an IBAN is valid iff its stripped
+// length is 15..34, it matches /^[A-Z]{2}\d{2}[A-Z0-9]+$/, and the
+// rearranged number (first four characters moved to the end, letters
+// expanded A=10..Z=35) is 1 mod 97.
 //
-// The rearrangement is folded into the arithmetic instead of building a
-// rearranged string: the body (characters from position 4 on) is
-// accumulated left to right, and the head (the first four characters,
-// always six expanded digits in a well-formed line) is kept apart. The
-// full number is body * 10^6 + head, and 10^6 mod 97 = 27, so the final
-// check is (body mod 97) * 27 + head == 1 (mod 97). The body accumulator
-// is only reduced once it passes 1e13, far inside float64's exact-integer
-// range, so the modulo runs a couple of times per line instead of once
-// per character.
+// Speed notes:
+// - The rearrangement is folded into the arithmetic: the body (from
+//   character 4 on) accumulates left to right, the head (first four
+//   characters, six expanded digits) is kept apart, and the final check
+//   is (body mod 97) * 27 + head == 1 (mod 97), since the full number is
+//   body * 10^6 + head and 10^6 mod 97 = 27.
+// - The body is consumed in digit runs and letter runs. A run chunk is
+//   at most 8 expanded digits and the accumulator is reduced to at most
+//   1e7 after every chunk, so it never passes ~1e15 — safely inside
+//   float64's exact integers — and the modulo runs per chunk, not per
+//   character. (A longer chunk on a large accumulator would overflow
+//   exact integer range and silently corrupt the remainder.)
+// - A line that is already decided — bad head, junk character, or more
+//   than 34 stripped characters — skips to its newline with the native
+//   indexOf instead of scanning the rest byte by byte.
+// - Output goes into a preallocated buffer, one write per file.
 
 import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 
-// Byte classification: -3 newline, -2 space, -1 anything else that can
-// never appear in a valid IBAN, 0..9 digit value, 10..35 letter value.
-const LUT = new Int16Array(256).fill(-1);
-for (let i = 0; i < 10; i++) LUT[48 + i] = i;
-for (let i = 0; i < 26; i++) {
-  LUT[65 + i] = 10 + i;
-  LUT[97 + i] = 10 + i;
-}
-LUT[32] = -2;
-LUT[10] = -3;
+function main() {
+  // Byte classification: -1 = can never appear in a valid IBAN,
+  // 0..9 digit value, 10..35 letter value (either case).
+  const LUT = new Int16Array(256).fill(-1);
+  for (let i = 0; i < 10; i++) LUT[48 + i] = i;
+  for (let i = 0; i < 26; i++) {
+    LUT[65 + i] = 10 + i;
+    LUT[97 + i] = 10 + i;
+  }
 
-const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+  const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+  const NL = Buffer.from([10]);
 
-for (const name of readdirSync(inDir)) {
-  if (!name.endsWith('.in')) continue;
-  const buf = readFileSync(inDir + '/' + name);
-  const n = buf.length;
-
-  let out = Buffer.allocUnsafe(Math.max(65536, n >> 1));
-  let o = 0;
-
-  // Per-line state, reset at every newline.
-  let pos = 0; // non-space characters seen on this line
-  let bad = 0; // pattern or character violation
-  let ccBad = 0; // first two non-space chars are not both letters
-  let c0 = 88; // 'X'
-  let c1 = 88;
-  let head = 0; // first four characters, expanded
-  let r = 0; // body accumulator, reduced lazily
-
-  const emit = () => {
-    if (o + 11 > out.length) {
-      const bigger = Buffer.allocUnsafe(out.length * 2);
-      out.copy(bigger);
-      out = bigger;
-    }
-    if (ccBad || pos < 2) {
-      out[o++] = 88;
-      out[o++] = 88;
-    } else {
-      out[o++] = c0;
-      out[o++] = c1;
-    }
-    out[o++] = 32;
-    const valid =
-      !bad && pos >= 15 && pos <= 34 && ((r % 97) * 27 + head) % 97 === 1;
-    if (valid) {
-      out[o++] = 86; // V
-      out[o++] = 65; // A
-      out[o++] = 76; // L
-      out[o++] = 73; // I
-      out[o++] = 68; // D
-    } else {
-      out[o++] = 73; // I
-      out[o++] = 78; // N
-      out[o++] = 86; // V
-      out[o++] = 65; // A
-      out[o++] = 76; // L
-      out[o++] = 73; // I
-      out[o++] = 68; // D
-    }
-    out[o++] = 10;
-    pos = 0;
-    bad = 0;
-    ccBad = 0;
-    head = 0;
-    r = 0;
-  };
-
-  for (let i = 0; i < n; i++) {
-    const b = buf[i];
-    const v = LUT[b];
-    // Alphanumerics are the overwhelming majority of bytes, so they take
-    // the first branch; spaces, newlines and junk fall through below.
-    if (v >= 0) {
-      pos++;
-      if (pos > 4) {
-        r = v < 10 ? r * 10 + v : r * 100 + v;
-        if (r > 1e13) r %= 97;
-      } else if (pos <= 2) {
-        if (v >= 10) {
-          if (pos === 1) c0 = b & 223;
-          else c1 = b & 223;
-          head = head * 100 + v;
-        } else {
-          ccBad = 1;
-          bad = 1;
-        }
-      } else if (v <= 9) {
-        head = head * 10 + v;
-      } else {
-        bad = 1;
+  for (const name of readdirSync(inDir)) {
+    if (!name.endsWith('.in')) continue;
+    const outPath = outDir + '/' + name.slice(0, -3) + '.out';
+    let buf = readFileSync(inDir + '/' + name);
+    if (buf.length === 0) {
+      try {
+        writeFileSync(outPath, buf);
+      } catch {
+        mkdirSync(outDir, { recursive: true });
+        writeFileSync(outPath, buf);
       }
-    } else if (v === -2) {
       continue;
-    } else if (v === -3) {
-      emit();
-    } else {
-      pos++;
-      if (pos <= 2) ccBad = 1;
-      bad = 1;
+    }
+    // Guarantee a trailing newline so the inner loops can read one byte
+    // past the last character of a line without a bounds check.
+    if (buf[buf.length - 1] !== 10) buf = Buffer.concat([buf, NL]);
+    const n = buf.length;
+    let out = Buffer.allocUnsafe(Math.max(65536, n >> 1));
+    let o = 0;
+    let i = 0;
+
+    while (i < n) {
+      let pos = 0; // non-space characters on this line
+      let bad = 0;
+      let ccBad = 0;
+      let c0 = 88; // 'X'
+      let c1 = 88;
+      let head = 0;
+      let r = 0;
+
+      line: {
+        // Head: the first four non-space characters.
+        while (pos < 4) {
+          const b = buf[i++];
+          if (b === 10) break line;
+          if (b === 32) continue;
+          pos++;
+          const v = LUT[b];
+          if (pos <= 2) {
+            if (v < 10) {
+              ccBad = 1;
+              bad = 1;
+              i = buf.indexOf(10, i) + 1;
+              break line;
+            }
+            if (pos === 1) c0 = b & 223;
+            else c1 = b & 223;
+            head = head * 100 + v;
+          } else if (v >= 0 && v <= 9) {
+            head = head * 10 + v;
+          } else {
+            bad = 1;
+            i = buf.indexOf(10, i) + 1;
+            break line;
+          }
+        }
+        // Body: digit runs and letter runs, reduced in chunks.
+        for (;;) {
+          const b = buf[i];
+          const d = b - 48;
+          if ((d >>> 0) < 10) {
+            let k = 0;
+            let dd = d;
+            do {
+              r = r * 10 + dd;
+              i++;
+              k++;
+              dd = buf[i] - 48;
+            } while ((dd >>> 0) < 10 && k < 8);
+            pos += k;
+            if (r > 1e7) r %= 97;
+            if (pos > 34) {
+              bad = 1;
+              i = buf.indexOf(10, i) + 1;
+              break;
+            }
+            continue;
+          }
+          if (b === 32) {
+            // Skip a whole run of spaces (doubled/leading/trailing
+            // spaces are part of the test mixes) in one go.
+            do i++;
+            while (buf[i] === 32);
+            continue;
+          }
+          if (b === 10) {
+            i++;
+            break;
+          }
+          const v = LUT[b];
+          if (v >= 10) {
+            let k = 0;
+            let vv = v;
+            do {
+              r = r * 100 + vv;
+              i++;
+              k++;
+              vv = LUT[buf[i]];
+            } while (vv >= 10 && k < 4);
+            pos += k;
+            if (r > 1e7) r %= 97;
+            if (pos > 34) {
+              bad = 1;
+              i = buf.indexOf(10, i) + 1;
+              break;
+            }
+            continue;
+          }
+          bad = 1;
+          i = buf.indexOf(10, i) + 1;
+          break;
+        }
+      }
+
+      if (o + 11 > out.length) {
+        const bigger = Buffer.allocUnsafe(out.length * 2);
+        out.copy(bigger);
+        out = bigger;
+      }
+      if (ccBad || pos < 2) {
+        out[o++] = 88;
+        out[o++] = 88;
+      } else {
+        out[o++] = c0;
+        out[o++] = c1;
+      }
+      out[o++] = 32;
+      if (!bad && pos >= 15 && pos <= 34 && ((r % 97) * 27 + head) % 97 === 1) {
+        out[o++] = 86; // VALID
+        out[o++] = 65;
+        out[o++] = 76;
+        out[o++] = 73;
+        out[o++] = 68;
+      } else {
+        out[o++] = 73; // INVALID
+        out[o++] = 78;
+        out[o++] = 86;
+        out[o++] = 65;
+        out[o++] = 76;
+        out[o++] = 73;
+        out[o++] = 68;
+      }
+      out[o++] = 10;
+    }
+
+    try {
+      writeFileSync(outPath, out.subarray(0, o));
+    } catch {
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(outPath, out.subarray(0, o));
     }
   }
-  if (n > 0 && buf[n - 1] !== 10) emit();
-
-  const outPath = outDir + '/' + name.slice(0, -3) + '.out';
-  try {
-    writeFileSync(outPath, out.subarray(0, o));
-  } catch {
-    mkdirSync(outDir, { recursive: true });
-    writeFileSync(outPath, out.subarray(0, o));
-  }
 }
+
+main();
