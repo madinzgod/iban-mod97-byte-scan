@@ -138,14 +138,41 @@ function main() {
                 i += 2;
                 k += 2;
                 dd = buf[i] - 48;
-                if ((dd >>> 0) >= 10 || k >= 8) break;
+                if ((dd >>> 0) >= 10 || k >= 8) {
+                  // Grouped layout ("XXXX XXXX"): a space between
+                  // digit groups does not end the chunk — skip it and
+                  // keep accumulating while the 8-digit cap allows.
+                  if (k < 8 && buf[i] === 32) {
+                    let j = i + 1;
+                    while (buf[j] === 32) j++;
+                    const nd = buf[j] - 48;
+                    if ((nd >>> 0) < 10) {
+                      i = j;
+                      dd = nd;
+                      continue;
+                    }
+                  }
+                  break;
+                }
                 continue;
               }
               r = r * 10 + dd;
               i++;
               k++;
               dd = buf[i] - 48;
-              if ((dd >>> 0) >= 10 || k >= 8) break;
+              if ((dd >>> 0) >= 10 || k >= 8) {
+                if (k < 8 && buf[i] === 32) {
+                  let j = i + 1;
+                  while (buf[j] === 32) j++;
+                  const nd = buf[j] - 48;
+                  if ((nd >>> 0) < 10) {
+                    i = j;
+                    dd = nd;
+                    continue;
+                  }
+                }
+                break;
+              }
             }
             pos += k;
             if (r > 1e7) r %= 97;
