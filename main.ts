@@ -25,13 +25,17 @@
 // - The common head shape (two letters, two check digits, no leading
 //   spaces) is taken in one lookahead instead of four loop turns.
 // - Output goes into a preallocated buffer, one write per file.
+// - Startup is part of the score, so fs comes from getBuiltinModule
+//   (no ESM import machinery) and the scan runs on plain Uint8Array
+//   views over the file/output buffers instead of Buffer itself.
 
-import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
+const { readFileSync, writeFileSync, readdirSync, mkdirSync } =
+  process.getBuiltinModule('node:fs');
 
 function main() {
-  // Byte classification: -1 = can never appear in a valid IBAN,
+  // Byte classification: 255 = can never appear in a valid IBAN,
   // 0..9 digit value, 10..35 letter value (either case).
-  const LUT = new Int16Array(256).fill(-1);
+  const LUT = new Uint8Array(256).fill(255);
   for (let i = 0; i < 10; i++) LUT[48 + i] = i;
   for (let i = 0; i < 26; i++) {
     LUT[65 + i] = 10 + i;
@@ -45,7 +49,8 @@ function main() {
   for (const name of readdirSync(inDir)) {
     if (!name.endsWith('.in')) continue;
     const outPath = outDir + '/' + name.slice(0, -3) + '.out';
-    let buf = readFileSync(inDir + '/' + name);
+    const raw = readFileSync(inDir + '/' + name);
+    let buf = new Uint8Array(raw.buffer, raw.byteOffset, raw.length);
     if (buf.length === 0) {
       try {
         writeFileSync(outPath, buf);
@@ -57,9 +62,13 @@ function main() {
     }
     // Guarantee a trailing newline so the inner loops can read one byte
     // past the last character of a line without a bounds check.
-    if (buf[buf.length - 1] !== 10) buf = Buffer.concat([buf, NL]);
+    if (buf[buf.length - 1] !== 10) {
+      const joined = Buffer.concat([raw, NL]);
+      buf = new Uint8Array(joined.buffer, joined.byteOffset, joined.length);
+    }
     const n = buf.length;
-    let out = Buffer.allocUnsafe(Math.max(65536, n >> 1));
+    const outRaw = Buffer.allocUnsafe(Math.max(65536, n >> 1));
+    let out = new Uint8Array(outRaw.buffer, outRaw.byteOffset, outRaw.length);
     let o = 0;
     let i = 0;
 
@@ -83,10 +92,10 @@ function main() {
           const v3 = LUT[buf[i + 3]];
           if (
             v0 >= 10 &&
+            v0 < 36 &&
             v1 >= 10 &&
-            v2 >= 0 &&
+            v1 < 36 &&
             v2 <= 9 &&
-            v3 >= 0 &&
             v3 <= 9
           ) {
             c0 = buf[i] & 223;
@@ -104,7 +113,7 @@ function main() {
           pos++;
           const v = LUT[b];
           if (pos <= 2) {
-            if (v < 10) {
+            if (v < 10 || v >= 36) {
               ccBad = 1;
               bad = 1;
               i = buf.indexOf(10, i) + 1;
@@ -113,7 +122,7 @@ function main() {
             if (pos === 1) c0 = b & 223;
             else c1 = b & 223;
             head = head * 100 + v;
-          } else if (v >= 0 && v <= 9) {
+          } else if (v <= 9) {
             head = head * 10 + v;
           } else {
             bad = 1;
@@ -195,25 +204,25 @@ function main() {
             break;
           }
           const v = LUT[b];
-          if (v >= 10) {
+          if (v >= 10 && v < 36) {
             // Letter run, two letters (four expanded digits) per step
             // when possible; chunk caps at 4 letters = 8 digits.
             let k = 0;
             let vv = v;
             for (;;) {
               const v2 = LUT[buf[i + 1]];
-              if (v2 >= 10 && k < 3) {
+              if (v2 >= 10 && v2 < 36 && k < 3) {
                 r = r * 10000 + vv * 100 + v2;
                 i += 2;
                 k += 2;
                 vv = LUT[buf[i]];
-                if (vv < 10 || k >= 4) {
+                if (vv < 10 || vv >= 36 || k >= 4) {
                   // Same group-space continuation as digit chunks.
                   if (k < 4 && buf[i] === 32) {
                     let j = i + 1;
                     while (buf[j] === 32) j++;
                     const nv = LUT[buf[j]];
-                    if (nv >= 10) {
+                    if (nv >= 10 && nv < 36) {
                       i = j;
                       vv = nv;
                       continue;
@@ -227,12 +236,12 @@ function main() {
               i++;
               k++;
               vv = LUT[buf[i]];
-              if (vv < 10 || k >= 4) {
+              if (vv < 10 || vv >= 36 || k >= 4) {
                 if (k < 4 && buf[i] === 32) {
                   let j = i + 1;
                   while (buf[j] === 32) j++;
                   const nv = LUT[buf[j]];
-                  if (nv >= 10) {
+                  if (nv >= 10 && nv < 36) {
                     i = j;
                     vv = nv;
                     continue;
@@ -257,8 +266,13 @@ function main() {
       }
 
       if (o + 11 > out.length) {
-        const bigger = Buffer.allocUnsafe(out.length * 2);
-        out.copy(bigger);
+        const biggerRaw = Buffer.allocUnsafe(out.length * 2);
+        const bigger = new Uint8Array(
+          biggerRaw.buffer,
+          biggerRaw.byteOffset,
+          biggerRaw.length
+        );
+        bigger.set(out);
         out = bigger;
       }
       if (ccBad || pos < 2) {
